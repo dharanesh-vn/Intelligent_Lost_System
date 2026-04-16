@@ -1,0 +1,53 @@
+# Python Virtual Environment
+venv/
+env/
+.venv/
+
+#  Python Cache Files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+#  Jupyter Notebook
+.ipynb_checkpoints/
+
+# Large Media Files
+*.avi
+*.mp4
+*.mov
+
+#  ML Model Files
+*.pt
+*.pth
+*.onnx
+*.h5
+
+# CSV Reports 
+final_log.csv
+
+# (optional: ignore ALL csv reports)
+# *.csv
+
+#  Generated Images 
+incident_images_final/
+snapshot_for_llava.jpg
+
+# If images are generated elsewhere too:
+*.jpg
+*.jpeg
+*.png
+
+#  Logs
+*.log
+
+#  Environment Variables
+.env
+
+#  IDE Files
+.vscode/
+.idea/
+
+#  OS Files
+.DS_Store
+Thumbs.db
