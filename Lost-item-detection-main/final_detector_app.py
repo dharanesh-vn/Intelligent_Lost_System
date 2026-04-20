@@ -1,139 +1,239 @@
+import streamlit as st
 import cv2
 from ultralytics import YOLO
-import numpy as np
 import joblib
 from datetime import datetime
 import csv
 import os
 import ollama
-import json
 import time
 import pandas as pd
-import os
-os.environ["OLLAMA_NO_GPU"] = "1"
+import tempfile
+import subprocess
 
-# --- CONFIGURATION ---
-VIDEO_SOURCE = "test_video.avi" 
 YOLO_MODEL_PATH = 'yolov8n.pt'
 MLP_MODEL_PATH = 'mlp.pkl'
 LOG_FILE = 'final_log.csv'
 IMAGE_LOG_DIR = 'incident_images_final'
-CAMERA_LOCATION = "MSc Aiml Department, Second Floor Classroom" 
+CAMERA_LOCATION = "MSc DCS Department, Second Floor Classroom"
 OLLAMA_MODEL = 'llama3'
+FFMPEG_PATH = r"C:\ffmpeg\bin\ffmpeg.exe"
+
 ITEM_CLASSES = ['backpack', 'handbag', 'suitcase', 'laptop']
 PERSON_CLASS = 'person'
 DECISION_THRESHOLD_SECONDS = 10
 
-# --- LLaVA FUNCTION (WITH FINAL CONTEXTUAL PROMPT) ---
-def generate_llava_report(image_path, item_class, location):
-    print("\n--- Generating report using LLaMA3... ---")
+# Normalize similar classes
+CLASS_MAP = {
+    'backpack': 'bag',
+    'handbag': 'bag',
+    'suitcase': 'bag',
+    'laptop': 'laptop'
+}
 
+os.makedirs(IMAGE_LOG_DIR, exist_ok=True)
+
+# LOAD MODELS
+@st.cache_resource
+def load_models():
+    yolo = YOLO(YOLO_MODEL_PATH)
+    mlp = joblib.load(MLP_MODEL_PATH)
+    return yolo, mlp
+
+yolo, mlp = load_models()
+
+# VIDEO CONVERSION
+def convert_to_mp4(input_path):
+    output_path = input_path + "_converted.mp4"
+
+    command = [
+        FFMPEG_PATH,
+        "-y",
+        "-i", input_path,
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "23",
+        "-c:a", "aac",
+        output_path
+    ]
+
+    subprocess.run(command)
+    return output_path if os.path.exists(output_path) else input_path
+
+# LLaMA 
+def generate_llava_report(item_class, location):
     prompt = f"""
-A {item_class} has been detected unattended in {location}.
-Generate a short, helpful one-line notification for a college office.
-"""
+You are an AI surveillance assistant.
 
+An unattended object has been detected.
+
+Details:
+- Item: {item_class}
+- Location: {location}
+
+Generate a professional alert in the following format:
+
+1. Title (max 6 words)
+2. Summary (one sentence)
+3. Action (recommended response)
+
+Keep it concise and formal.
+"""
     try:
         response = ollama.chat(
             model=OLLAMA_MODEL,
             messages=[{'role': 'user', 'content': prompt}]
         )
+        return response['message']['content'].strip()
+    except:
+        return f"""Title: Unattended Item Alert
+Summary: A {item_class} was detected unattended in {location}.
+Action: Please verify and secure the item immediately."""
 
-        report = response['message']['content'].strip()
+# DETECTION FUNCTION
+def run_detection(video_path):
 
-        if not report:
-            report = f"Notification: A {item_class} was found unattended in {location}."
+    cap = cv2.VideoCapture(video_path)
 
-        print("--- Report generated successfully ---")
-        return report
+    item_timers = {}
+    detected_set = set()
 
-    except Exception as e:
-        print(f"Error: {e}")
-        return f"Notification: A {item_class} was found unattended in {location}."
+    detected_images = []
+    reports = []
 
-# --- INITIALIZATION ---
-yolo = YOLO(YOLO_MODEL_PATH)
-mlp = joblib.load(MLP_MODEL_PATH)
-os.makedirs(IMAGE_LOG_DIR, exist_ok=True)
-if not os.path.exists(LOG_FILE):
-    with open(LOG_FILE, 'w', newline='') as f:
-        csv.writer(f).writerow(['Timestamp', 'Item', 'Location', 'Image_File', 'AI_Report'])
+    frame_count = 0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    progress_bar = st.progress(0)
 
-# --- STATE TRACKING ---
-unattended_timer_start = None
-last_item_info = None
-alert_triggered = False
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
 
-cap = cv2.VideoCapture(VIDEO_SOURCE)
-if not cap.isOpened():
-    print(f"Error: Could not open video source '{VIDEO_SOURCE}'.")
-    exit()
-    
-print("System armed. Starting detection...")
+        frame_count += 1
+        progress_bar.progress(min(frame_count / total_frames, 1.0))
 
-# --- MAIN LOOP ---
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        print("End of video stream.")
-        break
+        results = yolo(frame, conf=0.25, verbose=False)
 
-    results = yolo(frame, verbose=False)
-    person_present = False
-    item_info = None
-    
-    for box in results[0].boxes:
-        class_name = yolo.names[int(box.cls[0])]
-        
-        x1, y1, x2, y2 = map(int, box.xyxy[0])
-        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        cv2.putText(frame, class_name, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-        
-        if class_name == PERSON_CLASS:
-            person_present = True
-        elif class_name in ITEM_CLASSES and item_info is None:
-            item_info = {'class': class_name, 'confidence': float(box.conf[0])}
-            last_item_info = item_info
+        person_present = False
+        best_item = None
+        best_conf = 0
 
-    # --- DECISION LOGIC ---
-    if item_info and not person_present:
-        if unattended_timer_start is None:
-            unattended_timer_start = time.time()
-        
-        time_elapsed = time.time() - unattended_timer_start
-        
-        if time_elapsed > DECISION_THRESHOLD_SECONDS and not alert_triggered:
-            feature_names = ['person_present', 'item_present', 'item_confidence', 'time_elapsed']
-            mlp_input_data = pd.DataFrame([[0, 1, last_item_info['confidence'], time_elapsed]], columns=feature_names)
-            
-            prediction = mlp.predict(mlp_input_data)[0]
-            
-            if prediction == 1:
-                alert_triggered = True
-                print(f"\n>>> MLP ALERT: Unattended '{last_item_info['class']}' detected! <<<")
-                
-                ts = datetime.now()
-                img_filename = f"{last_item_info['class']}_{ts.strftime('%Y%m%d_%H%M%S')}.jpg"
-                final_img_path = os.path.join(IMAGE_LOG_DIR, img_filename)
-                cv2.imwrite(final_img_path, frame)
-                
-                ai_report = generate_llava_report(final_img_path, last_item_info['class'], CAMERA_LOCATION)
-                
-                with open(LOG_FILE, 'a', newline='') as f:
-                    csv.writer(f).writerow([ts.strftime("%Y-%m-%d %H:%M:%S"), last_item_info['class'], CAMERA_LOCATION, img_filename, ai_report])
-                
-                print(f"Incident logged. AI Report: '{ai_report}'")
-                cv2.putText(frame, "!!! ITEM FOUND !!!", (50, 50), cv2.FONT_HERSHEY_TRIPLEX, 1.5, (0, 255, 255), 2)
+        # Pick best detection only
+        for box in results[0].boxes:
+            class_name = yolo.names[int(box.cls[0])]
+            confidence = float(box.conf[0])
 
-    elif person_present:
-        unattended_timer_start = None
-        alert_triggered = False
+            if class_name == PERSON_CLASS:
+                person_present = True
 
-    cv2.imshow("Final Detector", frame)
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
+            elif class_name in ITEM_CLASSES:
+                mapped_class = CLASS_MAP[class_name]
 
-# --- CLEANUP ---
-cap.release()
-cv2.destroyAllWindows()
-print("System shut down.")
+                if confidence > best_conf:
+                    best_conf = confidence
+                    best_item = mapped_class
+
+        detected_items = []
+        if best_item:
+            detected_items.append((best_item, best_conf))
+
+        # LOGIC
+
+        if person_present:
+            item_timers.clear()
+            continue
+
+        for item, confidence in detected_items:
+
+            if item in detected_set:
+                continue
+
+            if item not in item_timers:
+                item_timers[item] = time.time()
+
+            time_elapsed = time.time() - item_timers[item]
+
+            if time_elapsed > DECISION_THRESHOLD_SECONDS:
+
+                mlp_input = pd.DataFrame(
+                    [[0, 1, confidence, time_elapsed]],
+                    columns=['person_present', 'item_present', 'item_confidence', 'time_elapsed']
+                )
+
+                prediction = mlp.predict(mlp_input)[0]
+
+                if prediction == 1 or confidence > 0.4:
+
+                    detected_set.add(item)
+
+                    ts = datetime.now()
+
+                    img_filename = f"{item}_{ts.strftime('%Y%m%d_%H%M%S')}.jpg"
+                    img_path = os.path.join(IMAGE_LOG_DIR, img_filename)
+
+                    cv2.imwrite(img_path, frame)
+
+                    detected_images.append(img_path)
+
+                    file_exists = os.path.exists(LOG_FILE)
+                    with open(LOG_FILE, 'a', newline='') as f:
+                        writer = csv.writer(f)
+                        if not file_exists:
+                            writer.writerow(['Timestamp', 'Item', 'Location', 'Image_File'])
+                        writer.writerow([
+                            ts.strftime("%Y-%m-%d %H:%M:%S"),
+                            item,
+                            CAMERA_LOCATION,
+                            img_filename
+                        ])
+
+                    report = generate_llava_report(item, CAMERA_LOCATION)
+                    reports.append(report)
+
+    cap.release()
+    progress_bar.empty()
+
+    return detected_images, reports
+
+# UI
+st.title("Intelligent Lost Item Detection System")
+
+uploaded_file = st.file_uploader("Upload Video", type=["mp4", "avi"])
+
+if uploaded_file is not None:
+    st.success("Video uploaded successfully!")
+
+    suffix = "." + uploaded_file.name.split('.')[-1]
+    tfile = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    tfile.write(uploaded_file.read())
+    video_path = tfile.name
+
+    preview_path = convert_to_mp4(video_path)
+
+    if os.path.exists(preview_path):
+        with open(preview_path, "rb") as f:
+            st.video(f.read())
+
+    if st.button("Run Detection"):
+
+        with st.spinner("Processing video... "):
+            images, reports = run_detection(video_path)
+
+        if images:
+            st.success(f"{len(images)} unattended items detected!")
+
+            for i in range(len(images)):
+                st.image(images[i], caption=f"Detection {i+1}")
+                st.write(reports[i])
+                st.divider()
+
+            #  TABLE VIEW
+            if os.path.exists(LOG_FILE):
+                df = pd.read_csv(LOG_FILE)
+
+                st.subheader("Incident Summary Table")
+                st.dataframe(df.tail(10))
+
+        else:
+            st.warning(" No unattended item detected.")
